@@ -1,0 +1,58 @@
+from std.crypto import { Sha256 }
+from zymail.mime import { Content }
+
+# The hash of a relaxed body (RFC 6376, 3.4.4). Each part must be whole lines.
+mod BodyHash do
+  pub struct
+    hash: Sha256,
+    waiting: Int = 0
+
+  pub fn new() :: BodyHash, do: %BodyHash{hash: Sha256.new()}
+
+  pub fn added(body: BodyHash, part: Content.Part) :: BodyHash do
+    case part do
+      {:encoded, lines} ->
+        with_text(body, lines)
+
+      {:text, text} ->
+        let {made, waiting} = List.reduce(lines(text), {"", 0}, fn line, so_far -> next(line, so_far) end)
+
+        if (made == "") do
+          %BodyHash{body | waiting: body.waiting + waiting}
+        else
+          %BodyHash{with_text(body, made) | waiting: waiting}
+        end
+    end
+  end
+
+  pub fn finished(body: BodyHash) :: Binary, do: Sha256.finished(body.hash)
+
+  pub fn of(pieces: [Content.Piece]) :: Result(Binary, Content.Fault(:never)) do
+    with {:ok, body} <- Content.fold(pieces, new(), fn so_far, part -> {:ok, added(so_far, part)} end) do
+      {:ok, finished(body)}
+    end
+  end
+
+  fn with_text(body: BodyHash, text: String) :: BodyHash do
+    let all = if (body.waiting == 0), do: text, else: String.repeat("\r\n", body.waiting) <> text
+
+    %BodyHash{hash: Sha256.added(body.hash, Binary.from_string(all)), waiting: 0}
+  end
+
+  fn lines(text: String) :: [String] do
+    let all = String.split(text, "\r\n")
+
+    if (String.ends_with?(text, "\r\n")), do: List.take(all, List.length(all) - 1), else: all
+  end
+
+  fn next(line: String, so_far: {String, Int}) :: {String, Int} do
+    let {made, waiting} = so_far
+    let short = Relaxed.spaces(line)
+
+    if (short == "") do
+      {made, waiting + 1}
+    else
+      {String.appended(String.appended(String.appended(made, String.repeat("\r\n", waiting)), short), "\r\n"), 0}
+    end
+  end
+end

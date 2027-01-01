@@ -1,0 +1,128 @@
+from std.net import { TcpSocket }
+from zymail.text import { Letters }
+from zymail.wire import { Line, Offers, Session, SignIn }
+
+mod Opening do
+  type Greeted = {Session, Offers}
+
+  pub fn done(settings: Smtp.Settings) :: Result(Smtp, Smtp.Failure) do
+    with {:ok, _} <- checked(settings),
+         {:ok, socket} <- Failures.at(
+           :connect,
+           Line.open(settings.host, settings.port, Int.max(1, settings.connect_ms))
+         ),
+         {:ok, {session, offers}} <- greeted(socket, settings) do
+      signed_in(session, offers, settings)
+    end
+  end
+
+  fn checked(settings: Smtp.Settings) :: Result(:ok, Smtp.Failure) do
+    let named = settings.hello != "" and Letters.every?(settings.hello, fn byte -> byte > 32 and byte < 127 end)
+    let open = settings.security == :insecure and settings.sign_in != :none
+    let {user, secret} = case settings.sign_in do
+      :none -> {"", ""}
+      {:password, user, password} -> {user, password}
+      {:token, user, token} -> {user, token}
+    end
+
+    cond do
+      settings.host == "" or not Letters.clean?(settings.host) -> {:error, {:setting, "host"}}
+      not Int.between?(settings.port, 1, 65535) -> {:error, {:setting, "port"}}
+      not named -> {:error, {:setting, "hello"}}
+      not Letters.clean?(user) or not Letters.clean?(secret) -> {:error, {:setting, "sign_in"}}
+      open -> {:error, :password_in_the_clear}
+      true -> {:ok, :ok}
+    end
+  end
+
+  fn greeted(sink socket: TcpSocket, settings: Smtp.Settings) :: Result(Greeted, Smtp.Failure) do
+    case settings.security do
+      :tls ->
+        with {:ok, line} <- secured(socket, settings) do
+          welcomed(line, settings)
+        end
+
+      :starttls ->
+        with {:ok, {session, offers}} <- welcomed({:plain, socket}, settings) do
+          upgraded(session, offers, settings)
+        end
+
+      :insecure -> welcomed({:plain, socket}, settings)
+
+      :insecure_with_password -> welcomed({:plain, socket}, settings)
+    end
+  end
+
+  fn secured(sink socket: TcpSocket, settings: Smtp.Settings) :: Result(Line.Line, Smtp.Failure) do
+    Failures.at(:tls, Line.secured(socket, settings.host, settings.authority, Int.max(1, settings.connect_ms)))
+  end
+
+  fn welcomed(sink line: Line.Line, settings: Smtp.Settings) :: Result(Greeted, Smtp.Failure) do
+    with {:ok, timed} <- Failures.at(:hello, Line.timed(line, settings.answer_ms, settings.write_ms)) do
+      var session = Session.new(timed, settings.write_ms, settings.answer_bytes)
+      let first = Session.answer(&session, settings.answer_ms)
+
+      with {:ok, _} <- told(session, Failures.expected(:hello, 2, first)) do
+        hello(session, settings)
+      end
+    end
+  end
+
+  fn hello(sink given: Session, settings: Smtp.Settings) :: Result(Greeted, Smtp.Failure) do
+    var session = given
+    let got = Session.command(&session, "EHLO #{settings.hello}", settings.answer_ms)
+
+    with {:ok, answer} <- told(session, Failures.expected(:hello, 2, got)) do
+      {:ok, {session, Offers.of(answer)}}
+    end
+  end
+
+  # Forgets everything said before TLS, and asks again (RFC 3207, 4.2).
+  fn upgraded(sink given: Session, offers: Offers, settings: Smtp.Settings) :: Result(Greeted, Smtp.Failure) do
+    var session = given
+
+    if (not offers.starttls) do
+      told(session, {:error, {:unsupported, "STARTTLS"}})
+    else
+      let got = Session.command(&session, "STARTTLS", settings.answer_ms)
+
+      with {:ok, _} <- told(session, Failures.expected(:tls, 2, got)),
+           {:ok, socket} <- told(session, Failures.at(:tls, Session.plain_socket(&session))),
+           {:ok, line} <- secured(socket, settings),
+           {:ok, timed} <- Failures.at(:tls, Line.timed(line, settings.answer_ms, settings.write_ms)) do
+        hello(Session.new(timed, settings.write_ms, settings.answer_bytes), settings)
+      end
+    end
+  end
+
+  fn signed_in(sink given: Session, offers: Offers, settings: Smtp.Settings) :: Result(Smtp, Smtp.Failure) do
+    var session = given
+    let server = {settings.host, settings.port}
+    let ready = %Smtp.Settings{settings | sign_in: :none}
+
+    case SignIn.done(&session, settings.sign_in, offers.sign_in, server, settings.answer_ms) do
+      {:ok, nil} ->
+        {:ok, %Smtp{session: session, offers: offers, settings: ready}}
+
+      {:ok, answer} ->
+        with {:ok, _} <- told(session, Failures.expected(:sign_in, 2, {:ok, answer})) do
+          {:ok, %Smtp{session: session, offers: offers, settings: ready}}
+        end
+
+      :not_offered -> told(session, {:error, {:unsupported, "AUTH for this sign in"}})
+
+      {:error, why} -> told(session, {:error, Failures.of(:sign_in, why)})
+    end
+  end
+
+  fn told(session: Session, sink done: Result(t, Smtp.Failure)) :: Result(t, Smtp.Failure) do
+    case done do
+      {:ok, value} ->
+        {:ok, value}
+
+      {:error, why} ->
+        Session.close(session)
+        {:error, why}
+    end
+  end
+end

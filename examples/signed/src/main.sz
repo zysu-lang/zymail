@@ -1,0 +1,40 @@
+from std.io import { File }
+from zymail import { Dkim, Mail }
+from std.crypto import { SigningKey }
+
+mod Main do
+  pub fn main(args: [String]) :: :ok do
+    case File.read_binary("key.pem") do
+      {:error, _} ->
+        print("key.pem cannot be read")
+
+      {:ok, pem} ->
+        case SigningKey.read(pem) do
+          {:ok, key} -> signed(key)
+          {:error, why} -> print("not a key that can sign: #{why}")
+        end
+    end
+  end
+
+  fn signed(key: SigningKey) :: :ok do
+    let signer = %Dkim.Signer{domain: "example.com", selector: "mail2026", key: key}
+    let mail = %Mail{
+      sender: %Mail.Address{email: "shop@example.com"},
+      to: [%Mail.Address{email: "ana@example.com"}],
+      subject: "Signed",
+      text: "Hello."
+    }
+
+    print("mail2026._domainkey.example.com TXT #{Dkim.record(SigningKey.public(key))}")
+    case Mail.prepare(mail) do
+      {:error, why} ->
+        print(Mail.show(why))
+
+      {:ok, ready} ->
+        case Dkim.signed(ready, signer) do
+          {:ok, last} -> print(Mail.head(last))
+          {:error, why} -> print(Dkim.show(why))
+        end
+    end
+  end
+end

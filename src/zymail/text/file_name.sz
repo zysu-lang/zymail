@@ -1,0 +1,45 @@
+# A file name as header parameters: plain if it is short ASCII, otherwise only as RFC 2231. Some programs would prefer
+# an ASCII copy beside it.
+mod FileName do
+  pub fn parameters(name: String) :: String do
+    let plain = HeaderText.quoted(name)
+
+    if (Letters.ascii?(name) and String.byte_size(plain) <= 62) do
+      ";\r\n filename=#{plain}"
+    else
+      extended(sections(name, 0, "", []))
+    end
+  end
+
+  fn extended(sections: [String]) :: String do
+    case sections do
+      [one] ->
+        ";\r\n filename*=UTF-8''#{one}"
+
+      many ->
+        let shown = List.map_with_index(many, fn part, i ->
+          ";\r\n filename*#{i}*=#{if (i == 0), do: "UTF-8''", else: ""}#{part}"
+        end)
+
+        String.join(shown, "")
+    end
+  end
+
+  fn sections(name: String, at: Int, sink last: String, sink made: [String]) :: [String] do
+    cond do
+      at >= String.byte_size(name) -> List.reverse([last | made])
+      String.byte_size(last) > 45 -> sections(name, at, "", [last | made])
+      true -> sections(name, at + 1, String.appended(last, percent(String.byte_at(name, at))), made)
+    end
+  end
+
+  fn percent(byte: Int) :: String do
+    let digits = "0123456789ABCDEF"
+
+    if (Letters.token?(byte) and byte != 42 and byte != 39 and byte != 37) do
+      String.from_byte(byte)
+    else
+      "%" <> String.slice(digits, byte / 16, 1) <> String.slice(digits, byte &&& 15, 1)
+    end
+  end
+end

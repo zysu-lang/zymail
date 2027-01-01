@@ -1,0 +1,198 @@
+from std.os import { Clock }
+from std.text import { Base64 }
+from zymail.mime import { Entity }
+from std.time import { Timestamptz }
+from zymail.dkim import { BodyHash, Relaxed }
+from zymail.text import { AddressText, Shown }
+from std.crypto import { Sha256, SigningKey, VerifyingKey }
+
+# Signs a message for a domain (RFC 6376, RFC 8301 and RFC 8463), with relaxed headers and body. It signs the whole
+# body and never uses `l=`, which would let others append to it.
+mod Dkim do
+  pub type Algorithm = :rsa_sha256 | :ed25519
+
+  pub struct Signer do
+    domain: String
+    selector: String
+    hidden key: SigningKey
+  end
+
+  # For a key kept in a vault or an HSM. `sign` gets bytes and returns their signature: RSASSA-PKCS1-v1_5 with
+  # SHA-256, or Ed25519.
+  pub struct OutsideSigner do
+    domain: String
+    selector: String
+    algorithm: Algorithm
+    hidden sign: (Binary) -> Result(Binary, String)
+  end
+
+  pub type Error = {:domain, String} | {:selector, String} | {:content, Mail.Invalid} | {:sign, String}
+
+  # Adds a signature. Files are read here and again when the message is sent; if one changed in between, it is not
+  # sent. For two signers, call it twice.
+  pub fn signed(ready: Mail.Ready, signer: Signer, at: Timestamptz? = nil) :: Result(Mail.Ready, Error) do
+    let key = signer.key
+
+    signed(
+      ready,
+      %OutsideSigner{
+        domain: signer.domain,
+        selector: signer.selector,
+        algorithm: SigningKey.algorithm(key),
+        sign: fn bytes -> {:ok, SigningKey.sign(key, bytes)} end
+      },
+      at: at
+    )
+  end
+
+  pub fn signed(ready: Mail.Ready, signer: OutsideSigner, at: Timestamptz? = nil) :: Result(Mail.Ready, Error) do
+    with {:ok, domain} <- named(signer.domain, {:domain, signer.domain}),
+         {:ok, selector} <- named(signer.selector, {:selector, signer.selector}),
+         {:ok, hash} <- body_hash(ready) do
+      let fields = List.reverse(List.filter(ready.fields, fn field -> covered?(field) end))
+      let empty = unsigned(signer.algorithm, {domain, selector}, unix(at), fields, hash)
+      let text = String.join(List.map(fields, fn field -> relaxed(field) <> "\r\n" end), "")
+      let all = Binary.from_string(text <> Relaxed.field("DKIM-Signature", empty))
+
+      with {:ok, signature} <- signature(signer, all) do
+        {:ok, with_field(ready, empty <> lines(Base64.encode(signature)), hash)}
+      end
+    end
+  end
+
+  # Ed25519 signs the hash as the message (RFC 8463, 3). RSA keys under 1024 bits are not allowed (RFC 8301, 3.2).
+  fn signature(signer: OutsideSigner, all: Binary) :: Result(Binary, Error) do
+    let sign = signer.sign
+
+    case sign(if (signer.algorithm == :rsa_sha256), do: all, else: Sha256.digest(all)) do
+      {:error, why} ->
+        {:error, {:sign, why}}
+
+      {:ok, made} ->
+        let size = Binary.size(made)
+        let good = if (signer.algorithm == :rsa_sha256), do: size >= 128, else: size == 64
+
+        if (good), do: {:ok, made}, else: {:error, {:sign, "a signature of #{size} bytes is not of a good key"}}
+    end
+  end
+
+  # The TXT record as one text. For RSA it is longer than one DNS string (255 bytes), so a zone file needs it split.
+  pub fn record(key: VerifyingKey) :: String do
+    case VerifyingKey.to_ed25519(key) do
+      nil -> "v=DKIM1; k=rsa; p=#{Base64.encode(VerifyingKey.to_der(key))}"
+      bytes -> "v=DKIM1; k=ed25519; p=#{Base64.encode(bytes)}"
+    end
+  end
+
+  fn named(text: String, why: Error) :: Result(String, Error) do
+    case AddressText.domain(text) do
+      nil -> {:error, why}
+      name -> {:ok, name}
+    end
+  end
+
+  fn body_hash(ready: Mail.Ready) :: Result(Binary, Error) do
+    case ready.body_hash do
+      nil ->
+        case BodyHash.of(ready.content) do
+          {:ok, hash} -> {:ok, hash}
+          {:error, {:file, path, error}} -> {:error, {:content, {:file, path, error}}}
+          {:error, {:changed, path}} -> {:error, {:content, {:file_changed, path}}}
+          {:error, {:step, _}} -> {:error, {:content, :changed}}
+        end
+
+      hash -> {:ok, hash}
+    end
+  end
+
+  fn covered?(field: {String, String}) :: Bool do
+    let {name, _} = field
+    let low = String.lower(name)
+    let known = [
+      "from",
+      "to",
+      "cc",
+      "reply-to",
+      "subject",
+      "date",
+      "message-id",
+      "in-reply-to",
+      "references",
+      "mime-version"
+    ]
+
+    List.member?(known, low) or String.starts_with?(low, "content-") or String.starts_with?(low, "list-")
+  end
+
+  fn relaxed(field: {String, String}) :: String do
+    let {name, value} = field
+
+    Relaxed.field(name, value)
+  end
+
+  fn unix(at: Timestamptz?) :: Int do
+    let given = if (at == nil), do: nil, else: Timestamptz.to_unix_ms(at)
+
+    if (given == nil), do: Clock.now(), else: given / 1000
+  end
+
+  # Fields go from last to first, as verifiers look for repeated ones (RFC 6376, 5.4.2).
+  fn unsigned(
+    algorithm: Algorithm,
+    place: {String, String},
+    time: Int,
+    fields: Entity.Fields,
+    hash: Binary
+  ) :: String do
+    let {domain, selector} = place
+    let name = if (algorithm == :rsa_sha256), do: "rsa-sha256", else: "ed25519-sha256"
+
+    String.join(
+      [
+        "v=1; a=#{name}; c=relaxed/relaxed; t=#{time}",
+        "d=#{domain}",
+        "s=#{selector}",
+        "h=#{names(fields)}",
+        "bh=#{Base64.encode(hash)}",
+        "b="
+      ],
+      ";\r\n "
+    )
+  end
+
+  # From is listed once more than it appears, so adding another From breaks the signature (RFC 6376, 5.4).
+  fn names(fields: Entity.Fields) :: String do
+    let all = List.map(fields, fn field ->
+      let {name, _} = field
+
+      String.lower(name)
+    end) ++ ["from"]
+
+    String.join(List.map(List.chunk(all, 5), fn some -> String.join(some, ":") end), ":\r\n ")
+  end
+
+  fn lines(signature: String) :: String do
+    if (String.byte_size(signature) <= 70) do
+      signature
+    else
+      let rest = String.slice(signature, 70, String.byte_size(signature) - 70)
+
+      String.slice(signature, 0, 70) <> "\r\n " <> lines(rest)
+    end
+  end
+
+  fn with_field(ready: Mail.Ready, value: String, hash: Binary) :: Mail.Ready do
+    let fields = [{"DKIM-Signature", value} | ready.fields]
+
+    %Mail.Ready{ready | fields: fields, size: Mail.size_of(fields, ready.content), body_hash: hash}
+  end
+
+  pub fn show(why: Error) :: String do
+    case why do
+      {:domain, name} -> "not a domain that can sign: #{Shown.text(name)}"
+      {:selector, name} -> "not a selector: #{Shown.text(name)}"
+      {:content, wrong} -> Mail.show(wrong)
+      {:sign, words} -> "the signature was not made: #{Shown.text(words)}"
+    end
+  end
+end

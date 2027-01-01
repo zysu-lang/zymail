@@ -1,0 +1,150 @@
+from std.net.tls import { Tls }
+from zymail.text import { Shown }
+from std.net import { Eyeballs, NetError }
+from zymail.wire import { Answer, Offers, Session, SignIn }
+
+# Sends messages through a server (RFC 5321 and RFC 6409). One value is one connection, for one process at a time. It
+# never resends or reconnects by itself.
+mod Smtp do
+  # :tls and :starttls both verify the certificate for `host`. :insecure refuses a password, and
+  # :insecure_with_password sends it in the clear.
+  pub type Security = :tls | :starttls | :insecure | :insecure_with_password
+
+  # - `port` does not follow `security`: STARTTLS is usually at 587.
+  # - `authority` is a PEM certificate, for a server that the system does not trust.
+  # - `connect_ms` counts twice, for the connection and for TLS. `write_ms` is for a write that makes no progress.
+  # - `accept_ms` is for the answer after the message. If it is too short, an accepted message seems lost and may be
+  #   sent twice. The defaults follow RFC 5321, 4.5.3.2.
+  pub struct Settings do
+    host: String
+    port: Int = 465
+    security: Security = :tls
+    authority: String? = nil
+    hidden sign_in: SignIn.SignIn = :none
+    hello: String = "localhost"
+    when_refused: :send_to_the_others | :send_to_nobody = :send_to_the_others
+    connect_ms: Int = 10000
+    answer_ms: Int = 300000
+    data_ms: Int = 120000
+    write_ms: Int = 180000
+    accept_ms: Int = 600000
+    answer_bytes: Int = 65536
+    message_bytes: Int = 26214400
+  end
+
+  pub type Step = :connect | :hello | :tls | :sign_in | :sender | :recipients | :content
+
+  pub struct Refused do
+    address: String
+    lasting: :temporary | :permanent
+    answer: Answer
+  end
+
+  pub struct Receipt do
+    message_id: String
+    accepted: [String]
+    answer: Answer
+  end
+
+  # {:unknown, message_id} means that all was sent and no answer came: sending again may deliver it twice. With any
+  # other failure nobody received it.
+  pub type Failure =
+    | {:temporary, Step, Answer}
+    | {:permanent, Step, Answer}
+    | {:recipients, [Refused]}
+    | {:content, Mail.Invalid}
+    | {:too_large, Int, Int}
+    | {:unsupported, String}
+    | {:setting, String}
+    | :password_in_the_clear
+    | {:host, String}
+    | {:network, Step, NetError | Eyeballs.Error}
+    | {:tls, Step, Tls.Error}
+    | {:timeout, Step}
+    | {:protocol, Step, String}
+    | {:closed, Step}
+    | :closed
+    | {:unknown, String}
+
+  pub type Delivery = {:ok, Receipt} | {:partial, Receipt, [Refused]} | {:error, Failure}
+
+  pub struct
+    session: Session,
+    offers: Offers,
+    settings: Settings,
+    open: Bool = true
+
+  pub fn connect(settings: Settings) :: Result(Smtp, Failure), do: Opening.done(settings)
+
+  # May be called many times on one connection. Servers close an idle one after some seconds.
+  pub fn deliver(inout smtp: Smtp, ready: Mail.Ready) :: Delivery do
+    if (smtp.open), do: Delivering.done(&smtp, ready), else: {:error, :closed}
+  end
+
+  pub fn close(sink smtp: Smtp) :: :ok do
+    if (smtp.open) do
+      var session = smtp.session
+      let _ = Session.command(&session, "QUIT", Int.min(2000, smtp.settings.answer_ms))
+
+      Session.close(session)
+    else
+      :ok
+    end
+  end
+
+  # Whether the message was certainly not delivered and may be sent again later.
+  pub fn retry?(why: Failure) :: Bool do
+    case why do
+      {:temporary, _, _} -> true
+      {:recipients, refused} -> List.any?(refused, fn one -> one.lasting == :temporary end)
+      {:network, _, _} -> true
+      {:timeout, _} -> true
+      {:closed, _} -> true
+      :closed -> true
+      {:host, _} -> true
+      _ -> false
+    end
+  end
+
+  # For people. It includes the words of the server, without control characters.
+  pub fn show(why: Failure) :: String do
+    case why do
+      {:temporary, step, answer} -> "refused for now, #{place(step)}: #{said(answer)}"
+      {:permanent, step, answer} -> "refused, #{place(step)}: #{said(answer)}"
+      {:recipients, refused} -> "nobody received it: " <> String.join(List.map(refused, fn one -> show(one) end), "; ")
+      {:content, wrong} -> Mail.show(wrong)
+      {:too_large, size, most} -> "the message has #{size} bytes, and #{most} are the most"
+      {:unsupported, name} -> "the server does not have #{name}"
+      {:setting, name} -> "the setting #{name} cannot be used"
+      :password_in_the_clear -> "a password or a token would go in the clear; use :tls or :starttls"
+      {:host, host} -> "no address for #{Shown.text(host)}"
+      {:network, step, error} -> "the network failed, #{place(step)}: #{error}"
+      {:tls, step, error} -> "TLS failed, #{place(step)}: #{error}"
+      {:timeout, step} -> "no answer in time, #{place(step)}"
+      {:protocol, step, words} -> "#{words}, #{place(step)}"
+      {:closed, step} -> "the server went away, #{place(step)}"
+      :closed -> "the connection is closed"
+      {:unknown, id} -> "all of #{id} went out and no answer came: it may have been delivered"
+    end
+  end
+
+  pub fn show(one: Refused) :: String, do: "#{one.address}: #{said(one.answer)}"
+
+  fn said(answer: Answer) :: String do
+    let status = if (answer.status == nil), do: "", else: " #{answer.status}"
+
+    "#{answer.code}#{status} #{Shown.text(String.replace(answer.text, "\n", " "))}"
+  end
+
+  fn place(step: Step) :: String do
+    case step do
+      :connect -> "while connecting"
+      :hello -> "at the greeting"
+      :tls -> "while TLS began"
+      :sign_in -> "at the sign in"
+      :sender -> "at the sender"
+      :recipients -> "at the recipients"
+      :content -> "at the message"
+    end
+  end
+end

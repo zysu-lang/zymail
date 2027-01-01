@@ -1,0 +1,93 @@
+from zymail.text import { FileName, QuotedPrintable }
+
+mod Entity do
+  pub type Fields = [{String, String}]
+
+  pub type Entity = {Fields, [Content.Piece]}
+
+  pub type Source = {:bytes, Binary} | {:file, String}
+
+  pub struct Item do
+    name: String
+    source: Source
+    content_type: String
+    id: String? = nil
+  end
+
+  pub type Fault = {:file, String, Content.Unread}
+
+  pub fn text(kind: String, words: String) :: Entity do
+    let fields = [{"Content-Type", "text/#{kind}; charset=utf-8"}, {"Content-Transfer-Encoding", "quoted-printable"}]
+
+    {fields, [{:text, QuotedPrintable.encode(words)}]}
+  end
+
+  pub fn item(given: Item) :: Result(Entity, Fault) do
+    let place = if (given.id == nil), do: "attachment", else: "inline"
+    let fields = [
+      {"Content-Type", given.content_type},
+      {"Content-Transfer-Encoding", "base64"},
+      {"Content-Disposition", place <> FileName.parameters(given.name)}
+    ]
+    let all = if (given.id == nil), do: fields, else: fields ++ [{"Content-ID", "<#{given.id}>"}]
+
+    with {:ok, piece} <- piece(given.source) do
+      {:ok, {all, [piece]}}
+    end
+  end
+
+  fn piece(source: Source) :: Result(Content.Piece, Fault) do
+    case source do
+      {:bytes, bytes} ->
+        {:ok, {:bytes, bytes}}
+
+      {:file, path} ->
+        case Content.with_file(path, fn _, size -> size end) do
+          {:ok, size} -> {:ok, {:file, path, size}}
+          {:error, why} -> {:error, {:file, path, why}}
+        end
+    end
+  end
+
+  # `=_` never appears in quoted-printable or base64, so the boundary is safe and the bytes are always the same (RFC
+  # 2045, 6.7).
+  pub fn multipart(kind: String, parts: [Entity]) :: Entity do
+    case parts do
+      [one] ->
+        one
+
+      _ ->
+        let mark = "=_zymail_#{kind}"
+        let inside = List.flat_map(parts, fn part ->
+          let {fields, pieces} = part
+
+          [{:text, "--#{mark}\r\n#{written(fields)}\r\n"} | pieces]
+        end)
+
+        {
+          [{"Content-Type", "multipart/#{kind}#{root(kind, parts)};\r\n boundary=\"#{mark}\""}],
+          inside ++ [{:text, "--#{mark}--\r\n"}]
+        }
+    end
+  end
+
+  # RFC 2387, 3.1: a related part names the type of its root.
+  fn root(kind: String, parts: [Entity]) :: String do
+    case {kind, parts} do
+      {"related", [{[{"Content-Type", first} | _], _} | _]} ->
+        let stop = String.index_of(first, ";")
+
+        ";\r\n type=\"#{if (stop == nil), do: first, else: String.slice(first, 0, stop)}\""
+
+      _ -> ""
+    end
+  end
+
+  pub fn written(fields: Fields) :: String do
+    String.join(List.map(fields, fn field ->
+      let {name, value} = field
+
+      "#{name}: #{value}\r\n"
+    end), "")
+  end
+end

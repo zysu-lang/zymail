@@ -1,0 +1,87 @@
+from std.text import { Base64 }
+
+# AUTH (RFC 4954). Passwords and tokens are not encrypted here: only TLS protects them.
+mod SignIn do
+  pub type SignIn = :none | {:password, String, String} | {:token, String, String}
+
+  pub type Done = {:ok, Answer?} | {:error, Line.Fault} | :not_offered
+
+  pub fn done(inout s: Session, who: SignIn, offered: [String], server: {String, Int}, ms: Int) :: Done do
+    let secret = case who do
+      :none -> ""
+      {:password, _, password} -> password
+      {:token, _, token} -> token
+    end
+
+    Session.keep(&s, secret)
+    case who do
+      :none ->
+        {:ok, nil}
+
+      {:password, user, password} ->
+        cond do
+          List.member?(offered, "PLAIN") -> once(&s, "PLAIN", "\0#{user}\0#{password}", "*", ms)
+          List.member?(offered, "LOGIN") -> asked(&s, user, password, ms)
+          true -> :not_offered
+        end
+
+      {:token, user, token} ->
+        cond do
+          List.member?(offered, "OAUTHBEARER") -> once(&s, "OAUTHBEARER", bearer(user, token, server), "AQ==", ms)
+
+          List.member?(offered, "XOAUTH2") ->
+            once(&s, "XOAUTH2", "user=#{user}\x01auth=Bearer #{token}\x01\x01", "", ms)
+
+          true -> :not_offered
+        end
+    end
+  end
+
+  # RFC 7628, 3.1. In the user, , and = are escaped as in GS2 (RFC 5801, 4).
+  fn bearer(user: String, token: String, server: {String, Int}) :: String do
+    let {host, port} = server
+    let name = String.replace(String.replace(user, "=", "=3D"), ",", "=2C")
+
+    "n,a=#{name},\x01host=#{host}\x01port=#{port}\x01auth=Bearer #{token}\x01\x01"
+  end
+
+  # On a 334 the server explains the failure, and answers only after `then`.
+  fn once(inout s: Session, name: String, words: String, then: String, ms: Int) :: Done do
+    let sent = kept(&s, words)
+
+    with {:ok, answer} <- Session.command(&s, "AUTH #{name} #{sent}", ms) do
+      if (answer.code == 334), do: last(Session.command(&s, then, ms)), else: {:ok, answer}
+    end
+  end
+
+  fn last(got: Result(Answer, Line.Fault)) :: Done do
+    case got do
+      {:ok, answer} -> {:ok, answer}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  # LOGIN has no RFC. The prompts of the server are ignored.
+  fn asked(inout s: Session, user: String, password: String, ms: Int) :: Done do
+    let sent = kept(&s, password)
+
+    with {:ok, first} <- Session.command(&s, "AUTH LOGIN", ms) do
+      if (first.code != 334) do
+        {:ok, first}
+      else
+        with {:ok, second} <- Session.command(&s, base64(user), ms) do
+          if (second.code == 334), do: last(Session.command(&s, sent, ms)), else: {:ok, second}
+        end
+      end
+    end
+  end
+
+  fn kept(inout s: Session, text: String) :: String do
+    let made = base64(text)
+
+    Session.keep(&s, made)
+    made
+  end
+
+  fn base64(text: String) :: String, do: Base64.encode(Binary.from_string(text))
+end

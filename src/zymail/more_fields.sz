@@ -1,0 +1,61 @@
+from zymail.mime import { Entity }
+from zymail.text import { HeaderText, Letters }
+
+mod MoreFields do
+  fn taken() :: [String] do
+    [
+      "from",
+      "sender",
+      "to",
+      "cc",
+      "bcc",
+      "reply-to",
+      "subject",
+      "date",
+      "message-id",
+      "mime-version",
+      "return-path",
+      "received",
+      "dkim-signature"
+    ]
+  end
+
+  pub fn read(given: Entity.Fields) :: Result(Entity.Fields, Mail.Invalid) do
+    case given do
+      [] ->
+        {:ok, []}
+
+      [{name, value} | rest] ->
+        let written = if (named?(name)), do: valued(name, value), else: nil
+
+        if (written == nil) do
+          {:error, {:header, name}}
+        else
+          with {:ok, others} <- read(rest) do
+            {:ok, [{name, written} | others]}
+          end
+        end
+    end
+  end
+
+  fn named?(name: String) :: Bool do
+    let low = String.lower(name)
+    let size = String.byte_size(name)
+    let letters = Letters.every?(name, fn byte -> byte == 45 or byte == 95 or Letters.alphanumeric?(byte) end)
+
+    size > 0 and size <= 70 and letters and not List.member?(taken(), low) and
+      not String.starts_with?(low, "content-") and not String.starts_with?(low, "resent-")
+  end
+
+  # ASCII is only folded, never encoded, because programs read it, as in List-Unsubscribe.
+  fn valued(name: String, value: String) :: String? do
+    let used = String.byte_size(name) + 2
+
+    cond do
+      String.trim(value) == "" or String.trim(value) != value or not Letters.clean?(value) -> nil
+      not Letters.ascii?(value) -> HeaderText.encoded(value, used)
+      HeaderText.longest(value) > 900 -> nil
+      true -> HeaderText.folded(value, used)
+    end
+  end
+end

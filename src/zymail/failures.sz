@@ -1,0 +1,37 @@
+from zymail.wire import { Answer, Line }
+
+mod Failures do
+  pub fn of(step: Smtp.Step, why: Line.Fault) :: Smtp.Failure do
+    case why do
+      {:host, host} -> {:host, host}
+      {:network, error} -> {:network, step, error}
+      {:tls, error} -> {:tls, step, error}
+      {:protocol, words} -> {:protocol, step, words}
+      :timeout -> {:timeout, step}
+      :closed -> {:closed, step}
+    end
+  end
+
+  pub fn at(step: Smtp.Step, done: Result(t, Line.Fault)) :: Result(t, Smtp.Failure) do
+    case done do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:error, of(step, why)}
+    end
+  end
+
+  # Only the first digit of the code is used (RFC 5321, 4.3.2).
+  pub fn refusal(step: Smtp.Step, answer: Answer) :: Smtp.Failure do
+    case Answer.family(answer) do
+      4 -> {:temporary, step, answer}
+      5 -> {:permanent, step, answer}
+      _ -> {:protocol, step, "the answer #{answer.code} has no place here"}
+    end
+  end
+
+  pub fn expected(step: Smtp.Step, family: Int, got: Result(Answer, Line.Fault)) :: Result(Answer, Smtp.Failure) do
+    case got do
+      {:error, why} -> {:error, of(step, why)}
+      {:ok, answer} -> if (Answer.family(answer) == family), do: {:ok, answer}, else: {:error, refusal(step, answer)}
+    end
+  end
+end

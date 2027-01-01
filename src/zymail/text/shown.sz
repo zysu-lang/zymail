@@ -1,0 +1,37 @@
+# Makes text from others safe to print: control characters become ?, and long texts are cut.
+mod Shown do
+  pub fn text(given: String) :: String do
+    let start = Letters.piece(given, 0, 300)
+    let safe = plain(start, 0, "")
+
+    if (String.byte_size(start) < String.byte_size(given)), do: safe <> "...", else: safe
+  end
+
+  pub fn plain(given: String, at: Int, sink made: String) :: String do
+    if (at == 0 and Letters.clean?(given)), do: given, else: replaced(given, at, Letters.utf8?(given), made)
+  end
+
+  fn replaced(given: String, at: Int, utf8: Bool, sink made: String) :: String do
+    if (at >= String.byte_size(given)) do
+      made
+    else
+      let one = String.slice(given, at, if (utf8), do: width(String.byte_at(given, at)), else: 1)
+
+      replaced(
+        given,
+        at + String.byte_size(one),
+        utf8,
+        String.appended(made, if (Letters.clean?(one)), do: one, else: "?")
+      )
+    end
+  end
+
+  fn width(byte: Int) :: Int do
+    cond do
+      byte < 128 -> 1
+      byte < 224 -> 2
+      byte < 240 -> 3
+      true -> 4
+    end
+  end
+end

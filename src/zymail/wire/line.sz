@@ -1,0 +1,168 @@
+from std.net.dns import { Dns }
+from std.net.tls import { Tls, TlsConfig, TlsStream }
+from std.net import { Eyeballs, HappyEyeballs, Ip, NetError, TcpSocket }
+
+mod Line do
+  pub type Line = {:plain, TcpSocket} | {:secure, TlsStream}
+
+  pub type Fault =
+    | {:host, String}
+    | {:network, NetError | Eyeballs.Error}
+    | {:tls, Tls.Error}
+    | {:protocol, String}
+    | :timeout
+    | :closed
+
+  pub fn open(host: String, port: Int, ms: Int) :: Result(TcpSocket, Fault) do
+    with {:ok, addresses} <- addresses(host) do
+      case HappyEyeballs.connect(addresses, port, ms) do
+        {:ok, socket} -> {:ok, socket}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, why} -> {:error, {:network, why}}
+      end
+    end
+  end
+
+  fn addresses(host: String) :: Result([Ip.Address], Fault) do
+    case Ip.parse(host) do
+      nil ->
+        var resolver = Dns.resolver()
+        let found = Dns.lookup_host(&resolver, host)
+
+        Dns.close(&resolver)
+        case found do
+          {:ok, all} -> {:ok, all}
+          {:error, _} -> {:error, {:host, host}}
+        end
+
+      address -> {:ok, [address]}
+    end
+  end
+
+  # `authority` is a PEM certificate, or nil for the ones that the system trusts.
+  pub fn secured(sink socket: TcpSocket, host: String, authority: String?, ms: Int) :: Result(Line, Fault) do
+    let made = with {:ok, config} <- trusting(authority) do
+      let stream = Tls.connect(socket, host, Tls.with_handshake_timeout(config, ms))
+
+      Tls.release(config)
+      stream
+    end
+
+    case made do
+      {:ok, stream} -> {:ok, {:secure, stream}}
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, why} -> {:error, {:tls, why}}
+    end
+  end
+
+  fn trusting(authority: String?) :: Result(TlsConfig, Tls.Error) do
+    with {:ok, config} <- Tls.client() do
+      if (authority == nil), do: {:ok, config}, else: Tls.with_roots(config, Binary.from_string(authority))
+    end
+  end
+
+  pub fn timed(line: Line, read_ms: Int, write_ms: Int) :: Result(Line, Fault) do
+    case line do
+      {:plain, socket} ->
+        case TcpSocket.timeouts(socket, read_ms, write_ms) do
+          {:ok, ready} -> {:ok, {:plain, ready}}
+          {:error, why} -> {:error, plain(why)}
+        end
+
+      {:secure, stream} ->
+        case Tls.timeouts(stream, read_ms, write_ms) do
+          {:ok, ready} -> {:ok, {:secure, ready}}
+          {:error, why} -> {:error, secure(why)}
+        end
+    end
+  end
+
+  pub fn write(line: Line, text: String) :: Result(:ok, Fault) do
+    case line do
+      {:plain, socket} ->
+        case TcpSocket.write(socket, text) do
+          {:ok, _} -> {:ok, :ok}
+          {:error, why} -> {:error, plain(why)}
+        end
+
+      {:secure, stream} ->
+        case Tls.write(stream, text) do
+          {:ok, _} -> {:ok, :ok}
+          {:error, why} -> {:error, secure(why)}
+        end
+    end
+  end
+
+  pub fn read(line: Line) :: Result(Binary, Fault) do
+    case line do
+      {:plain, socket} ->
+        case TcpSocket.read(socket, 4096) do
+          {:ok, bytes} -> {:ok, bytes}
+          {:error, why} -> {:error, plain(why)}
+        end
+
+      {:secure, stream} ->
+        case Tls.read(stream, 4096) do
+          {:ok, bytes} -> {:ok, bytes}
+          {:error, why} -> {:error, secure(why)}
+        end
+    end
+  end
+
+  # What is ready to read, maybe nothing. TLS may hold bytes that the socket no longer has.
+  pub fn now(line: Line) :: Result(Binary, Fault) do
+    case TcpSocket.read_within(socket(line), 16709, 0) do
+      {:error, :timeout} -> opened(line, {:ok, Binary.new(0)})
+      got -> opened(line, got)
+    end
+  end
+
+  pub fn socket(line: Line) :: TcpSocket do
+    case line do
+      {:plain, socket} -> socket
+      {:secure, stream} -> stream.socket
+    end
+  end
+
+  pub fn opened(line: Line, got: Result(Binary, NetError)) :: Result(Binary, Fault) do
+    case {line, got} do
+      {_, {:error, why}} ->
+        {:error, plain(why)}
+
+      {{:plain, _}, {:ok, bytes}} ->
+        {:ok, bytes}
+
+      {{:secure, stream}, {:ok, bytes}} ->
+        case Tls.absorb(stream, bytes) do
+          {:ok, words} -> {:ok, words}
+          {:error, why} -> {:error, secure(why)}
+        end
+    end
+  end
+
+  fn plain(why: NetError) :: Fault do
+    case why do
+      :timeout -> :timeout
+      :closed -> :closed
+      other -> {:network, other}
+    end
+  end
+
+  # Servers often close without a TLS goodbye. That is safe here, because an incomplete answer is never accepted.
+  fn secure(why: Tls.Error) :: Fault do
+    case why do
+      :timeout -> :timeout
+      :closed -> :closed
+      :truncated -> :closed
+      {:net, inner} -> plain(inner)
+      other -> {:tls, other}
+    end
+  end
+
+  pub fn close(line: Line) :: :ok do
+    case line do
+      {:plain, socket} -> TcpSocket.close(socket)
+      {:secure, stream} -> Tls.close(stream)
+    end
+  end
+end

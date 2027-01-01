@@ -1,0 +1,55 @@
+mod Letters do
+  pub fn every?(text: String, good: (Int) -> Bool) :: Bool, do: from?(text, 0, good)
+
+  fn from?(text: String, at: Int, good: (Int) -> Bool) :: Bool do
+    at >= String.byte_size(text) or (good(String.byte_at(text, at)) and from?(text, at + 1, good))
+  end
+
+  pub fn ascii?(text: String) :: Bool, do: every?(text, fn byte -> byte < 128 end)
+
+  pub fn utf8?(text: String) :: Bool, do: Binary.to_string(Binary.from_string(text)) != nil
+
+  # Valid UTF-8 without control characters, including U+0080 to U+009F, U+2028 and U+2029, which some programs read
+  # as line breaks.
+  pub fn clean?(text: String) :: Bool do
+    every?(text, fn byte -> byte >= 32 and byte != 127 end) and utf8?(text) and not breaks?(text, 0)
+  end
+
+  fn breaks?(text: String, at: Int) :: Bool do
+    cond do
+      at + 1 >= String.byte_size(text) -> false
+      String.byte_at(text, at) == 194 and String.byte_at(text, at + 1) < 160 -> true
+      String.matches_at?(text, at, "\xe2\x80\xa8") or String.matches_at?(text, at, "\xe2\x80\xa9") -> true
+      true -> breaks?(text, at + 1)
+    end
+  end
+
+  pub fn alphanumeric?(byte: Int) :: Bool do
+    Int.between?(byte, 48, 57) or Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122)
+  end
+
+  pub fn atom?(byte: Int) :: Bool do
+    alphanumeric?(byte) or String.contains?("!#$%&'*+-/=?^_`{|}~", String.from_byte(byte))
+  end
+
+  pub fn token?(byte: Int) :: Bool do
+    byte > 32 and byte < 127 and not String.contains?("()<>@,;:\\\"/[]?=", String.from_byte(byte))
+  end
+
+  # Up to `most` bytes without splitting a UTF-8 character. It always gives at least one byte, so a loop over it
+  # ends.
+  pub fn piece(text: String, at: Int, most: Int) :: String do
+    let left = String.byte_size(text) - at
+
+    if (left <= most), do: String.slice(text, at, left), else: String.slice(text, at, whole(text, at, at + most) - at)
+  end
+
+  # If no character starts in the last four bytes, this is not UTF-8 and is cut anywhere.
+  fn whole(text: String, at: Int, stop: Int) :: Int do
+    let start = List.find(List.range(0, 4), fn back ->
+      stop - back > at and (String.byte_at(text, stop - back) &&& 192) != 128
+    end)
+
+    if (start == nil), do: Int.max(at + 1, stop), else: stop - start
+  end
+end

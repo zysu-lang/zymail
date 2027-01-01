@@ -1,0 +1,226 @@
+from std.os import { Clock }
+from std.net import { TcpSocket }
+from zymail.text import { Secrets }
+
+# Commands and answers. `rest` is unread input, and its first `seen` bytes have no line end.
+mod Session do
+  pub struct
+    line: Line.Line,
+    hidden rest: Binary,
+    seen: Int = 0,
+    write_ms: Int,
+    answer_bytes: Int,
+    ear: Ear.Ear? = nil,
+    over: Bool = false,
+    # Sent secrets, in every form, to remove from answers.
+    hidden secrets: [String] = []
+
+  struct Reading do
+    due: Int
+    room: Int
+    code: Int = 0
+    lines: [String] = []
+  end
+
+  pub fn new(line: Line.Line, write_ms: Int, answer_bytes: Int) :: Session do
+    %Session{line: line, rest: Binary.new(0), write_ms: write_ms, answer_bytes: answer_bytes}
+  end
+
+  # The only function that sends a command. Text with a line break is refused, and so is an answer that came before
+  # the command.
+  pub fn command(inout s: Session, text: String, ms: Int) :: Result(Answer, Line.Fault) do
+    if (String.contains?(text, "\r") or String.contains?(text, "\n") or String.contains?(text, "\0")) do
+      {:error, {:protocol, "a command with another line in it was not sent"}}
+    else
+      case early(&s) do
+        {:ok, nil} ->
+          with {:ok, _} <- write(&s, text <> "\r\n") do
+            answer(&s, ms)
+          end
+
+        {:ok, last} -> {:ok, last}
+
+        {:error, why} -> {:error, why}
+      end
+    end
+  end
+
+  # Nothing may be waiting before a command, except a 4xx from a server about to close (RFC 5321, 3.8).
+  pub fn early(inout s: Session) :: Result(Answer?, Line.Fault) do
+    let now = Line.now(s.line)
+    let more = case now do
+      {:ok, bytes} -> bytes
+      {:error, _} -> Binary.new(0)
+    end
+
+    s.rest = Binary.concat(s.rest, more)
+    case now do
+      {:error, why} when Binary.size(s.rest) == 0 -> {:error, why}
+      _ -> if (Binary.size(s.rest) == 0), do: {:ok, nil}, else: goodbye(&s)
+    end
+  end
+
+  fn goodbye(inout s: Session) :: Result(Answer?, Line.Fault) do
+    s.over = true
+    case answer(&s, 0) do
+      {:ok, answer} when Answer.family(answer) == 4 -> {:ok, answer}
+      _ -> {:error, {:protocol, "the server answered before it was asked"}}
+    end
+  end
+
+  pub fn write(inout s: Session, text: String) :: Result(:ok, Line.Fault), do: Line.write(s.line, text)
+
+  pub fn answer(inout s: Session, ms: Int) :: Result(Answer, Line.Fault) do
+    more(&s, %Reading{due: now_ms() + ms, room: s.answer_bytes})
+  end
+
+  fn now_ms() :: Int, do: Clock.monotonic_ns() / 1000000
+
+  fn more(inout s: Session, r: Reading) :: Result(Answer, Line.Fault) do
+    let stop = line_end(s.rest, s.seen)
+    let size = Binary.size(s.rest)
+
+    cond do
+      stop >= r.room or (stop < 0 and size >= r.room) ->
+        {:error, {:protocol, "an answer larger than the limit"}}
+
+      stop < 0 ->
+        s.seen = Int.max(0, size - 1)
+        with {:ok, _} <- arrived(&s, r.due) do
+          more(&s, r)
+        end
+
+      true ->
+        let line = Binary.copy(Binary.slice(s.rest, 0, stop))
+
+        s.rest = Binary.slice(s.rest, stop + 2, size - stop - 2)
+        s.seen = 0
+        taken(&s, %Reading{r | room: r.room - stop - 2}, line)
+    end
+  end
+
+  fn line_end(bytes: Binary, at: Int) :: Int do
+    cond do
+      at + 1 >= Binary.size(bytes) -> -1
+      Binary.at(bytes, at) == 13 and Binary.at(bytes, at + 1) == 10 -> at
+      true -> line_end(bytes, at + 1)
+    end
+  end
+
+  pub fn listen(inout s: Session) :: :ok do
+    s.ear = Ear.open(s.line)
+    :ok
+  end
+
+  pub fn spoken?(inout s: Session) :: Result(Bool, Line.Fault) do
+    let ear = s.ear
+    let got = if (ear == nil), do: nil, else: Ear.heard(ear, 0)
+
+    if (got == nil) do
+      {:ok, false}
+    else
+      s.ear = nil
+      with {:ok, bytes} <- Line.opened(s.line, got) do
+        s.rest = Binary.concat(s.rest, bytes)
+        if (Binary.size(bytes) == 0), do: listen(&s)
+        {:ok, Binary.size(bytes) > 0}
+      end
+    end
+  end
+
+  fn arrived(inout s: Session, due: Int) :: Result(:ok, Line.Fault) do
+    let left = due - now_ms()
+
+    if (left <= 0) do
+      {:error, :timeout}
+    else
+      case s.ear do
+        nil -> read(&s, left)
+        ear -> heard(&s, ear, left)
+      end
+    end
+  end
+
+  fn heard(inout s: Session, ear: Ear.Ear, left: Int) :: Result(:ok, Line.Fault) do
+    case Ear.heard(ear, left) do
+      nil ->
+        {:error, :timeout}
+
+      got ->
+        s.ear = nil
+        with {:ok, bytes} <- Line.opened(s.line, got) do
+          s.rest = Binary.concat(s.rest, bytes)
+          {:ok, :ok}
+        end
+    end
+  end
+
+  fn read(inout s: Session, left: Int) :: Result(:ok, Line.Fault) do
+    with {:ok, timed} <- Line.timed(s.line, left, s.write_ms), {:ok, bytes} <- Line.read(timed) do
+      s.rest = Binary.concat(s.rest, bytes)
+      {:ok, :ok}
+    end
+  end
+
+  # "250-" has more lines after it. "250 " and "250" are the last.
+  fn taken(inout s: Session, r: Reading, line: Binary) :: Result(Answer, Line.Fault) do
+    let size = Binary.size(line)
+    let code = code_of(line)
+    let mark = if (size > 3), do: UInt8.to_int(Binary.at(line, 3)), else: 32
+    let words = if (size > 4), do: Secrets.masked(letters(Binary.slice(line, 4, size - 4)), s.secrets), else: ""
+
+    cond do
+      code == 0 or (mark != 32 and mark != 45) -> {:error, {:protocol, "an answer without a code"}}
+      r.code != 0 and r.code != code -> {:error, {:protocol, "an answer with two codes"}}
+      mark == 45 -> more(&s, %Reading{r | code: code, lines: [words | r.lines]})
+      true -> {:ok, Answer.of(code, List.reverse([words | r.lines]))}
+    end
+  end
+
+  pub fn keep(inout s: Session, secret: String) :: :ok do
+    s.secrets = [secret | s.secrets]
+    :ok
+  end
+
+  fn code_of(line: Binary) :: Int do
+    if (Binary.size(line) < 3) do
+      0
+    else
+      let {a, b, c} = {digit(line, 0), digit(line, 1), digit(line, 2)}
+
+      if (a < 2 or a > 5 or b < 0 or c < 0), do: 0, else: a * 100 + b * 10 + c
+    end
+  end
+
+  fn digit(line: Binary, at: Int) :: Int do
+    let value = UInt8.to_int(Binary.at(line, at)) - 48
+
+    if (value < 0 or value > 9), do: -1, else: value
+  end
+
+  # Bytes that are not UTF-8 become ?.
+  fn letters(bytes: Binary) :: String do
+    case Binary.to_string(bytes) do
+      nil -> String.join(List.map(List.range(0, Binary.size(bytes)), fn at -> letter(bytes, at) end), "")
+      text -> text
+    end
+  end
+
+  fn letter(bytes: Binary, at: Int) :: String do
+    let byte = UInt8.to_int(Binary.at(bytes, at))
+
+    if (byte < 128), do: String.from_byte(byte), else: "?"
+  end
+
+  # Gives the socket for STARTTLS. Any byte received before TLS may be injected, so it is an error (as in
+  # CVE-2021-22947).
+  pub fn plain_socket(inout s: Session) :: Result(TcpSocket, Line.Fault) do
+    case {early(&s), s.line} do
+      {{:ok, nil}, {:plain, socket}} -> {:ok, socket}
+      {{:error, why}, _} -> {:error, why}
+      _ -> {:error, {:protocol, "the server said more before the TLS began"}}
+    end
+  end
+
+  pub fn close(s: Session) :: :ok, do: Line.close(s.line)
+end

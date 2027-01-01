@@ -1,0 +1,58 @@
+from zymail.text import { Shown }
+
+# An answer (RFC 5321, 4.2): the code, the enhanced status such as "5.1.1" when present (RFC 3463), and the text, with
+# control characters as ?.
+mod Answer do
+  pub struct
+    code: Int,
+    status: String? = nil,
+    text: String
+
+  pub fn family(answer: Answer) :: Int, do: answer.code / 100
+
+  pub fn of(code: Int, lines: [String]) :: Answer do
+    let status = case lines do
+      [first | _] -> status_of(code, first)
+      [] -> nil
+    end
+    let words = List.map(lines, fn line ->
+      let given = status != nil and status_of(code, line) == status
+
+      Shown.plain(if (given), do: after_status(line), else: line, 0, "")
+    end)
+
+    %Answer{code: code, status: status, text: String.join(words, "\n")}
+  end
+
+  fn first_word(line: String) :: String do
+    case String.split_once(line, " ") do
+      {word, _} -> word
+      nil -> line
+    end
+  end
+
+  fn after_status(line: String) :: String do
+    case String.split_once(line, " ") do
+      {_, words} -> words
+      nil -> ""
+    end
+  end
+
+  # The status must be of the same family as the code.
+  fn status_of(code: Int, line: String) :: String? do
+    let word = first_word(line)
+
+    case String.split(word, ".") do
+      [family, subject, detail] ->
+        if (family == "#{code / 100}" and digits?(subject) and digits?(detail)), do: word, else: nil
+
+      _ -> nil
+    end
+  end
+
+  fn digits?(text: String) :: Bool do
+    let size = String.byte_size(text)
+
+    size > 0 and size < 4 and List.all?(String.chars(text), fn c -> String.contains?("0123456789", c) end)
+  end
+end

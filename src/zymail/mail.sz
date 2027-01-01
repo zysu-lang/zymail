@@ -1,0 +1,271 @@
+from std.time import { Timestamptz }
+from zymail.mime import { Content, Entity }
+from zymail.text import { AddressText, HeaderText, Letters, MailDate, Shown }
+
+mod Mail do
+  pub struct Address do
+    email: String
+    name: String = ""
+  end
+
+  # `content` is {:bytes, bytes} or {:file, path}; a file is read while the message goes out. With `inline_id:
+  # "logo"` the HTML shows it with <img src="cid:logo">.
+  pub struct Attachment do
+    name: String
+    content: Entity.Source
+    content_type: String = "application/octet-stream"
+    inline_id: String? = nil
+  end
+
+  # `bcc` is written nowhere in the message. `date` and `message_id` are made when nil.
+  pub struct
+    sender: Address,
+    to: [Address] = [],
+    cc: [Address] = [],
+    bcc: [Address] = [],
+    reply_to: [Address] = [],
+    subject: String,
+    text: String? = nil,
+    html: String? = nil,
+    attachments: [Attachment] = [],
+    headers: [{String, String}] = [],
+    date: Timestamptz? = nil,
+    message_id: String? = nil
+
+  pub type Invalid =
+    | {:address, String}
+    | {:header, String}
+    | {:attachment, String}
+    | {:text, String}
+    | {:message_id, String}
+    | {:file, String, Content.Unread}
+    | {:file_changed, String}
+    | :changed
+    | :date
+    | :no_recipient
+    | :no_content
+    | :no_random
+
+  # Always sends the same bytes, however many times. `unicode` says that an address is not ASCII.
+  pub struct Ready do
+    sender: String
+    to: [String]
+    message_id: String
+    fields: Entity.Fields
+    content: [Content.Piece]
+    size: Int
+    unicode: Bool
+    body_hash: Binary? = nil
+  end
+
+  pub fn prepare(mail: Mail) :: Result(Ready, Invalid) do
+    with {:ok, sender} <- address(mail.sender),
+         {:ok, to} <- addresses(mail.to),
+         {:ok, cc} <- addresses(mail.cc),
+         {:ok, bcc} <- addresses(mail.bcc),
+         {:ok, reply_to} <- addresses(mail.reply_to),
+         {:ok, first} <- first_fields(mail, sender),
+         {:ok, more} <- more_fields(mail),
+         {:ok, {outer, content}} <- content(mail) do
+      let shown = [{"From", [sender]}, {"To", to}, {"Cc", cc}, {"Reply-To", reply_to}]
+      let people = List.map(List.filter(shown, fn field -> not no_one?(field) end), fn field -> people_field(field) end)
+      let fields = first ++ people ++ more ++ [{"MIME-Version", "1.0"} | outer]
+      let all = List.uniq(List.map(to ++ cc ++ bcc, fn one -> one.email end))
+      let written = [sender.email | all] ++ List.map(reply_to, fn one -> one.email end)
+
+      if (all == []) do
+        {:error, :no_recipient}
+      else
+        {
+          :ok,
+          %Ready{
+            sender: sender.email,
+            to: all,
+            message_id: id_of(first),
+            fields: fields,
+            content: content,
+            size: size_of(fields, content),
+            unicode: List.any?(written, fn one -> not Letters.ascii?(one) end)
+          }
+        }
+      end
+    end
+  end
+
+  pub fn size_of(fields: Entity.Fields, content: [Content.Piece]) :: Int do
+    String.byte_size(Entity.written(fields)) + 2 + Content.size(content)
+  end
+
+  pub fn head(ready: Ready) :: String, do: Entity.written(ready.fields) <> "\r\n"
+
+  pub fn bytes(ready: Ready) :: Result(Binary, Invalid) do
+    let done = Content.fold(ready.content, head(ready), fn made, part -> joined(made, part) end)
+
+    case done do
+      {:ok, all} -> {:ok, Binary.from_string(all)}
+      {:error, why} -> {:error, invalid(why)}
+    end
+  end
+
+  fn joined(sink made: String, part: Content.Part) :: Result(String, Invalid) do
+    case part do
+      {:text, text} -> {:ok, String.appended(made, text)}
+      {:encoded, text} -> {:ok, String.appended(made, text)}
+    end
+  end
+
+  fn invalid(why: Content.Fault(Invalid)) :: Invalid do
+    case why do
+      {:step, given} -> given
+      {:file, path, error} -> {:file, path, error}
+      {:changed, path} -> {:file_changed, path}
+    end
+  end
+
+  fn addresses(all: [Address]) :: Result([Address], Invalid) do
+    case all do
+      [] ->
+        {:ok, []}
+
+      [one | rest] ->
+        with {:ok, good} <- address(one), {:ok, others} <- addresses(rest) do
+          {:ok, [good | others]}
+        end
+    end
+  end
+
+  fn address(given: Address) :: Result(Address, Invalid) do
+    let read = AddressText.read(given.email)
+
+    cond do
+      read == nil -> {:error, {:address, given.email}}
+      not Letters.clean?(given.name) -> {:error, {:address, given.name}}
+      true -> {:ok, %Address{email: read, name: given.name}}
+    end
+  end
+
+  fn no_one?(field: {String, [Address]}) :: Bool do
+    let {_, all} = field
+
+    all == []
+  end
+
+  fn people_field(field: {String, [Address]}) :: {String, String} do
+    let {name, all} = field
+
+    {name, String.join(List.map(all, fn one -> person(one) end), ",\r\n ")}
+  end
+
+  fn person(one: Address) :: String do
+    let simple = Letters.every?(one.name, fn byte -> byte == 32 or Letters.alphanumeric?(byte) end)
+    let short = String.byte_size(one.name) <= 60 and Letters.ascii?(one.name) and not String.contains?(one.name, "=?")
+
+    cond do
+      one.name == "" -> one.email
+      short and simple and String.trim(one.name) == one.name -> "#{one.name}\r\n <#{one.email}>"
+      short -> "#{HeaderText.quoted(one.name)}\r\n <#{one.email}>"
+      true -> "#{HeaderText.encoded(one.name, 10)}\r\n <#{one.email}>"
+    end
+  end
+
+  fn first_fields(mail: Mail, sender: Address) :: Result(Entity.Fields, Invalid) do
+    let date = MailDate.show(if (mail.date == nil), do: Timestamptz.now(), else: mail.date)
+
+    with {:ok, id} <- MessageId.of(mail.message_id, sender.email) do
+      cond do
+        date == nil -> {:error, :date}
+        not Letters.clean?(mail.subject) -> {:error, {:text, "subject"}}
+        true -> {:ok, [{"Message-ID", "<#{id}>"}, {"Date", date}, {"Subject", HeaderText.free(mail.subject, 9)}]}
+      end
+    end
+  end
+
+  fn id_of(first: Entity.Fields) :: String do
+    case first do
+      [{"Message-ID", id} | _] -> String.slice(id, 1, String.byte_size(id) - 2)
+      _ -> ""
+    end
+  end
+
+  fn more_fields(mail: Mail) :: Result(Entity.Fields, Invalid), do: MoreFields.read(mail.headers)
+
+  fn content(mail: Mail) :: Result(Entity.Entity, Invalid) do
+    let forms = List.flat_map([{"plain", mail.text}, {"html", mail.html}], fn form ->
+      case form do
+        {_, nil} -> []
+        {kind, words} -> [{kind, words}]
+      end
+    end)
+    let {shown, files} = List.partition(mail.attachments, fn one -> one.inline_id != nil end)
+
+    with {:ok, _} <- readable(forms), {:ok, images} <- items(shown), {:ok, others} <- items(files) do
+      let texts = List.map(forms, fn form ->
+        let {kind, words} = form
+
+        Entity.text(kind, words)
+      end)
+
+      cond do
+        texts == [] and images == [] and others == [] ->
+          {:error, :no_content}
+
+        texts == [] ->
+          {:ok, mixed(images ++ others)}
+
+        true ->
+          let related = Entity.multipart("related", [Entity.multipart("alternative", texts) | images])
+
+          {:ok, if (others == []), do: related, else: Entity.multipart("mixed", [related | others])}
+      end
+    end
+  end
+
+  fn mixed(parts: [Entity.Entity]) :: Entity.Entity, do: Entity.multipart("mixed", parts)
+
+  fn readable(forms: [{String, String}]) :: Result(:ok, Invalid) do
+    case forms do
+      [] -> {:ok, :ok}
+      [{kind, words} | rest] -> if (Letters.utf8?(words)), do: readable(rest), else: {:error, {:text, kind}}
+    end
+  end
+
+  fn items(all: [Attachment]) :: Result([Entity.Entity], Invalid) do
+    case all do
+      [] ->
+        {:ok, []}
+
+      [one | rest] ->
+        with {:ok, given} <- item(one), {:ok, made} <- Entity.item(given), {:ok, others} <- items(rest) do
+          {:ok, [made | others]}
+        end
+    end
+  end
+
+  fn item(one: Attachment) :: Result(Entity.Item, Invalid) do
+    let named = one.name != "" and Letters.clean?(one.name)
+    let id = one.inline_id == nil or MessageId.word?(one.inline_id)
+
+    if (named and id and ContentType.good?(one.content_type)) do
+      {:ok, %Entity.Item{name: one.name, source: one.content, content_type: one.content_type, id: one.inline_id}}
+    else
+      {:error, {:attachment, one.name}}
+    end
+  end
+
+  pub fn show(why: Invalid) :: String do
+    case why do
+      {:address, text} -> "not an address that can be used: #{Shown.text(text)}"
+      {:header, name} -> "a header that cannot be written: #{Shown.text(name)}"
+      {:attachment, name} -> "an attachment with a bad name, type or id: #{Shown.text(name)}"
+      {:text, place} -> "the #{place} has a letter that cannot be there"
+      {:message_id, text} -> "not a Message-ID: #{Shown.text(text)}"
+      {:file, path, error} -> "#{Shown.text(path)}: #{Content.show(error)}"
+      {:file_changed, path} -> "#{Shown.text(path)} is not as it was when the message was prepared"
+      :changed -> "a file is not as it was when the message was signed"
+      :date -> "the date has not a year of four digits"
+      :no_recipient -> "nobody receives it"
+      :no_content -> "it has no text, no HTML and no attachment"
+      :no_random -> "the system gives no random bytes"
+    end
+  end
+end

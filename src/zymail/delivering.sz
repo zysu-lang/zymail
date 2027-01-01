@@ -1,0 +1,269 @@
+from zymail.mime import { Content }
+from zymail.dkim import { BodyHash }
+from zymail.wire import { Answer, Dots, Line, Session }
+
+mod Delivering do
+  struct Sending do
+    session: Session
+    before: Dots.Before = :start
+    hash: BodyHash?
+  end
+
+  type Stopped = {Smtp.Failure, Session?}
+
+  type Answered = {[String], [Smtp.Refused]}
+
+  pub fn done(inout smtp: Smtp, ready: Mail.Ready) :: Smtp.Delivery do
+    let begun = with {:ok, _} <- fits(smtp, ready),
+                     {:ok, _} <- expected(&smtp, :sender, 2, sender(smtp, ready), smtp.settings.answer_ms) do
+      recipients(&smtp, ready.to, {[], []})
+    end
+
+    case begun do
+      {:error, why} -> {:error, why}
+      {:ok, {accepted, refused}} -> chosen(&smtp, ready, accepted, refused)
+    end
+  end
+
+  fn fits(smtp: Smtp, ready: Mail.Ready) :: Result(:ok, Smtp.Failure) do
+    let most = case smtp.offers.size do
+      nil -> smtp.settings.message_bytes
+      size -> Int.min(size, smtp.settings.message_bytes)
+    end
+
+    cond do
+      ready.unicode and not (smtp.offers.unicode and smtp.offers.eight_bits) -> {:error, {:unsupported, "SMTPUTF8"}}
+      ready.size > most -> {:error, {:too_large, ready.size, most}}
+      true -> {:ok, :ok}
+    end
+  end
+
+  fn sender(smtp: Smtp, ready: Mail.Ready) :: String do
+    let size = if (smtp.offers.sized), do: " SIZE=#{ready.size}", else: ""
+    let unicode = if (ready.unicode), do: " BODY=8BITMIME SMTPUTF8", else: ""
+
+    "MAIL FROM:<#{ready.sender}>#{size}#{unicode}"
+  end
+
+  fn recipients(inout smtp: Smtp, to: [String], so_far: Answered) :: Result(Answered, Smtp.Failure) do
+    let {accepted, refused} = so_far
+
+    case to do
+      [] ->
+        {:ok, {List.reverse(accepted), List.reverse(refused)}}
+
+      [one | rest] ->
+        case expected(&smtp, :recipients, 2, "RCPT TO:<#{one}>", smtp.settings.answer_ms) do
+          {:ok, _} -> recipients(&smtp, rest, {[one | accepted], refused})
+          {:error, {:temporary, _, answer}} when smtp.open -> recipients(&smtp, rest, no(so_far, one, answer))
+          {:error, {:permanent, _, answer}} when smtp.open -> recipients(&smtp, rest, no(so_far, one, answer))
+          {:error, why} -> {:error, why}
+        end
+    end
+  end
+
+  # Some servers answer 552 for too many recipients, and it means "later" (RFC 5321, 4.5.3.1.10).
+  fn no(so_far: Answered, address: String, answer: Answer) :: Answered do
+    let {accepted, refused} = so_far
+    let lasting = if (Answer.family(answer) == 4 or answer.code == 552), do: :temporary, else: :permanent
+
+    {accepted, [%Smtp.Refused{address: address, lasting: lasting, answer: answer} | refused]}
+  end
+
+  fn chosen(inout smtp: Smtp, ready: Mail.Ready, accepted: [String], refused: [Smtp.Refused]) :: Smtp.Delivery do
+    let nobody = refused != [] and smtp.settings.when_refused == :send_to_nobody
+
+    if (accepted == [] or nobody) do
+      forgotten(&smtp)
+      {:error, {:recipients, refused}}
+    else
+      case message(&smtp, ready) do
+        {:error, why} -> {:error, why}
+
+        {:ok, answer} ->
+          let receipt = %Smtp.Receipt{message_id: ready.message_id, accepted: accepted, answer: answer}
+
+          if (refused == []), do: {:ok, receipt}, else: {:partial, receipt, refused}
+      end
+    end
+  end
+
+  fn forgotten(inout smtp: Smtp) :: :ok do
+    if (smtp.open) do
+      let _ = one(&smtp, :sender, 2, "RSET", smtp.settings.answer_ms)
+    end
+    :ok
+  end
+
+  fn expected(
+    inout smtp: Smtp,
+    step: Smtp.Step,
+    family: Int,
+    command: String,
+    ms: Int
+  ) :: Result(Answer, Smtp.Failure) do
+    let got = one(&smtp, step, family, command, ms)
+
+    case got do
+      {:error, _} when step != :recipients -> forgotten(&smtp)
+      _ -> :ok
+    end
+    got
+  end
+
+  fn one(inout smtp: Smtp, step: Smtp.Step, family: Int, command: String, ms: Int) :: Result(Answer, Smtp.Failure) do
+    var session = smtp.session
+    let got = Session.command(&session, command, ms)
+
+    smtp.session = session
+    judged(&smtp, Failures.expected(step, family, got))
+  end
+
+  # After a plain 4xx or 5xx the connection is still good. A 421 means that the server closes it.
+  fn judged(inout smtp: Smtp, sink got: Result(Answer, Smtp.Failure)) :: Result(Answer, Smtp.Failure) do
+    let over = case got do
+      {:ok, _} -> false
+      {:error, {:temporary, _, answer}} -> answer.code == 421
+      {:error, {:permanent, _, _}} -> false
+      {:error, _} -> true
+    end
+
+    if (over or smtp.session.over), do: ended(&smtp)
+    got
+  end
+
+  fn ended(inout smtp: Smtp) :: :ok do
+    Session.close(smtp.session)
+    smtp.open = false
+    :ok
+  end
+
+  fn message(inout smtp: Smtp, ready: Mail.Ready) :: Result(Answer, Smtp.Failure) do
+    with {:ok, _} <- expected(&smtp, :content, 3, "DATA", smtp.settings.data_ms) do
+      with {:ok, _} <- begun(&smtp) do
+        sending(&smtp, ready)
+      end
+    end
+  end
+
+  # Anything received between the answer to DATA and the message is an error.
+  fn begun(inout smtp: Smtp) :: Result(:ok, Smtp.Failure) do
+    var session = smtp.session
+    let done = case Session.early(&session) do
+      {:ok, nil} -> {:ok, :ok}
+      {:ok, goodbye} -> {:error, Failures.refusal(:content, goodbye)}
+      {:error, why} -> {:error, Failures.of(:content, why)}
+    end
+
+    if (done == {:ok, :ok}), do: Session.listen(&session)
+    smtp.session = session
+    if (done != {:ok, :ok}), do: ended(&smtp)
+    done
+  end
+
+  fn sending(inout smtp: Smtp, ready: Mail.Ready) :: Result(Answer, Smtp.Failure) do
+    let hash = if (ready.body_hash == nil), do: nil, else: BodyHash.new()
+    let start = %Sending{session: smtp.session, hash: hash}
+
+    case written(start, ready) do
+      {:ok, last} ->
+        finished(&smtp, ready, last)
+
+      # Without the last dot the server has no message, but only closing the connection makes that certain.
+      {:error, {why, last}} ->
+        let said = if (last == nil), do: nil, else: refused_early(last, Int.min(1000, smtp.settings.answer_ms))
+
+        ended(&smtp)
+        {:error, if (said == nil), do: why, else: said}
+    end
+  end
+
+  fn written(sink start: Sending, ready: Mail.Ready) :: Result(Sending, Stopped) do
+    with {:ok, begun} <- sent(start, {:text, Mail.head(ready)}, false) do
+      case Content.fold(ready.content, begun, fn now, part -> sent(now, part, true) end) do
+        {:ok, last} -> if (same?(last, ready)), do: silent(last), else: {:error, {{:content, :changed}, nil}}
+        {:error, {:step, why}} -> {:error, why}
+        {:error, {:file, path, error}} -> {:error, {{:content, {:file, path, error}}, nil}}
+        {:error, {:changed, path}} -> {:error, {{:content, {:file_changed, path}}, nil}}
+      end
+    end
+  end
+
+  fn refused_early(last: Session, ms: Int) :: Smtp.Failure? do
+    var session = last
+
+    case Failures.expected(:content, 2, Session.answer(&session, ms)) do
+      {:error, {:temporary, step, answer}} -> {:temporary, step, answer}
+      {:error, {:permanent, step, answer}} -> {:permanent, step, answer}
+      _ -> nil
+    end
+  end
+
+  # A file may have changed since it was signed, even with the same size.
+  fn same?(last: Sending, ready: Mail.Ready) :: Bool do
+    case last.hash do
+      nil -> true
+      hash -> BodyHash.finished(hash) == ready.body_hash
+    end
+  end
+
+  fn silent(now: Sending) :: Result(Sending, Stopped) do
+    var session = now.session
+
+    case Session.spoken?(&session) do
+      {:ok, false} -> {:ok, %Sending{now | session: session}}
+      {:ok, true} -> {:error, {{:protocol, :content, "the server answered before the end of the message"}, session}}
+      {:error, why} -> {:error, {Failures.of(:content, why), nil}}
+    end
+  end
+
+  fn sent(now: Sending, part: Content.Part, of_body: Bool) :: Result(Sending, Stopped) do
+    let hash = if (now.hash == nil or not of_body), do: now.hash, else: BodyHash.added(now.hash, part)
+    let {text, before} = case part do
+      {:encoded, lines} -> {lines, :start}
+      {:text, words} -> Dots.doubled(words, now.before)
+    end
+
+    with {:ok, quiet} <- silent(now) do
+      var session = quiet.session
+
+      case Session.write(&session, text) do
+        {:ok, _} -> {:ok, %Sending{session: session, before: before, hash: hash}}
+        {:error, why} -> {:error, {Failures.of(:content, why), session}}
+      end
+    end
+  end
+
+  # From here only the answer says what happened. With more text behind it, other than a goodbye, nobody knows which
+  # answer is for the message.
+  fn finished(inout smtp: Smtp, ready: Mail.Ready, last: Sending) :: Result(Answer, Smtp.Failure) do
+    var session = last.session
+    let put = Session.write(&session, Dots.ending(last.before))
+
+    let got = Session.answer(&session, if (put == {:ok, :ok}), do: smtp.settings.accept_ms, else: 1000)
+    let alone = case got do
+      {:ok, _} -> last?(Session.early(&session))
+      {:error, _} -> true
+    end
+
+    smtp.session = session
+    let told = judged(&smtp, Failures.expected(:content, 2, got))
+
+    if (put != {:ok, :ok} and smtp.open), do: ended(&smtp)
+    case told do
+      {:ok, answer} when alone and put == {:ok, :ok} -> {:ok, answer}
+      {:error, {:temporary, step, answer}} -> {:error, {:temporary, step, answer}}
+      {:error, {:permanent, step, answer}} -> {:error, {:permanent, step, answer}}
+      _ -> {:error, {:unknown, ready.message_id}}
+    end
+  end
+
+  fn last?(more: Result(Answer?, Line.Fault)) :: Bool do
+    case more do
+      {:ok, nil} -> true
+      {:ok, answer} -> answer.code == 421
+      {:error, {:protocol, _}} -> false
+      {:error, _} -> true
+    end
+  end
+end

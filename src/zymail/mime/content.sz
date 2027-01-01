@@ -1,0 +1,168 @@
+from std.text import { Base64 }
+from std.io import { ByteSource, File, FileInfo, IoError, ReadError }
+
+# The message in pieces, each of whole lines ending in CRLF. A file is read a part at a time.
+mod Content do
+  pub type Piece = {:text, String} | {:bytes, Binary} | {:file, String, Int}
+
+  pub type Part = {:text, String} | {:encoded, String}
+
+  pub type Unread = IoError | :not_a_file
+
+  pub type Fault(e) = {:file, String, Unread} | {:changed, String} | {:step, e}
+
+  # A base64 line is 57 bytes of data. Each read crosses to another thread, so it takes many lines.
+  fn line_bytes() :: Int, do: 57
+
+  fn part_bytes() :: Int, do: 57 * 4096
+
+  pub fn size(pieces: [Piece]) :: Int do
+    List.sum(List.map(pieces, fn piece ->
+      case piece do
+        {:text, text} -> String.byte_size(text)
+        {:bytes, bytes} -> encoded_size(Binary.size(bytes))
+        {:file, _, count} -> encoded_size(count)
+      end
+    end))
+  end
+
+  fn encoded_size(count: Int) :: Int do
+    (count + 2) / 3 * 4 + (count + line_bytes() - 1) / line_bytes() * 2
+  end
+
+  pub fn fold(pieces: [Piece], sink held: a, step: (a, Part) -> Result(a, e)) :: Result(a, Fault(e)) do
+    case pieces do
+      [] ->
+        {:ok, held}
+
+      [piece | rest] ->
+        with {:ok, next} <- one(piece, held, step) do
+          fold(rest, next, step)
+        end
+    end
+  end
+
+  fn one(piece: Piece, sink held: a, step: (a, Part) -> Result(a, e)) :: Result(a, Fault(e)) do
+    case piece do
+      {:text, text} -> stepped(step(held, {:text, text}))
+      {:bytes, bytes} -> held_bytes(bytes, 0, held, step)
+      {:file, path, size} -> file(path, size, held, step)
+    end
+  end
+
+  fn stepped(done: Result(a, e)) :: Result(a, Fault(e)) do
+    case done do
+      {:ok, next} -> {:ok, next}
+      {:error, why} -> {:error, {:step, why}}
+    end
+  end
+
+  fn held_bytes(bytes: Binary, at: Int, sink held: a, step: (a, Part) -> Result(a, e)) :: Result(a, Fault(e)) do
+    let count = Int.min(part_bytes(), Binary.size(bytes) - at)
+
+    if (count == 0) do
+      {:ok, held}
+    else
+      with {:ok, next} <- stepped(step(held, {:encoded, lines(Binary.slice(bytes, at, count))})) do
+        held_bytes(bytes, at + count, next, step)
+      end
+    end
+  end
+
+  fn file(path: String, size: Int, sink held: a, step: (a, Part) -> Result(a, e)) :: Result(a, Fault(e)) do
+    let done = with_file(path, fn opened, _ -> read(opened, size, held, step) end)
+
+    case done do
+      {:error, why} -> {:error, {:file, path, why}}
+      {:ok, {:ok, next}} -> {:ok, next}
+      {:ok, {:error, :changed}} -> {:error, {:changed, path}}
+      {:ok, {:error, {:step, why}}} -> {:error, {:step, why}}
+    end
+  end
+
+  # Opening a pipe may block for ever, so the type is checked before opening, and again after, in case it was
+  # replaced.
+  pub fn with_file(path: String, use: (File.File, Int) -> t) :: Result(t, Unread) do
+    with {:ok, _} <- plain_size(File.info(path)) do
+      case File.open(path, :read_only, fn opened -> {:ok, used(opened, use)} end) do
+        {:ok, done} -> done
+        {:error, why} -> {:error, why}
+      end
+    end
+  end
+
+  fn used(opened: File.File, use: (File.File, Int) -> t) :: Result(t, Unread) do
+    with {:ok, size} <- plain_size(File.info(opened)) do
+      {:ok, use(opened, size)}
+    end
+  end
+
+  fn plain_size(found: File.Result(FileInfo)) :: Result(Int, Unread) do
+    case found do
+      {:error, why} -> {:error, why}
+      {:ok, info} -> if (info.kind == :file), do: {:ok, info.size}, else: {:error, :not_a_file}
+    end
+  end
+
+  pub fn show(why: Unread) :: String do
+    case why do
+      :not_a_file -> "it is not a plain file"
+      other -> IoError.show(other)
+    end
+  end
+
+  fn read(
+    opened: File.File,
+    left: Int,
+    sink held: a,
+    step: (a, Part) -> Result(a, e)
+  ) :: Result(a, :changed | {:step, e}) do
+    var source = File.source(opened)
+    var buffer = Binary.new(Int.max(1, Int.min(part_bytes(), left)))
+    let wanted = Int.min(part_bytes(), left)
+
+    case filled(&source, &buffer, 0, Int.max(1, wanted)) do
+      {:error, _} -> {:error, :changed}
+
+      {:ok, count} when left == 0 -> if (count == 0), do: {:ok, held}, else: {:error, :changed}
+
+      {:ok, count} when count < wanted -> {:error, :changed}
+
+      {:ok, count} ->
+        case step(held, {:encoded, lines(buffer)}) do
+          {:error, why} -> {:error, {:step, why}}
+          {:ok, next} -> read(opened, left - count, next, step)
+        end
+    end
+  end
+
+  fn filled(inout source: s, inout buffer: Binary, at: Int, wanted: Int) :: Result(Int, ReadError) when s: ByteSource do
+    if (at == wanted) do
+      {:ok, at}
+    else
+      case ByteSource.read_into(&source, &buffer, at, wanted - at) do
+        {:error, why} -> {:error, why}
+        {:ok, 0} -> {:ok, at}
+        {:ok, count} -> filled(&source, &buffer, at + count, wanted)
+      end
+    end
+  end
+
+  fn lines(bytes: Binary) :: String do
+    let letters = Base64.encode(bytes)
+
+    broken(letters, 0, "")
+  end
+
+  fn broken(letters: String, at: Int, sink made: String) :: String do
+    let count = Int.min(76, String.byte_size(letters) - at)
+
+    if (count == 0) do
+      made
+    else
+      let next = String.appended(made, String.slice(letters, at, count))
+
+      broken(letters, at + count, String.appended(next, "\r\n"))
+    end
+  end
+end

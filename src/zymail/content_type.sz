@@ -1,0 +1,22 @@
+from zymail.text import { Letters }
+
+# A message or a multipart may not be sent in base64 (RFC 2046, 5.1.1 and 5.2.1), so they are refused.
+mod ContentType do
+  pub fn good?(text: String) :: Bool do
+    let {kind, options} = case String.split_once(text, ";") do
+      nil -> {text, " "}
+      parts -> parts
+    end
+
+    let plain = Letters.clean?(text) and Letters.ascii?(text) and String.byte_size(text) <= 200
+
+    case String.split_once(String.lower(kind), "/") do
+      {"message", _} -> false
+      {"multipart", _} -> false
+      {first, second} -> plain and options != "" and token?(first) and token?(second)
+      nil -> false
+    end
+  end
+
+  fn token?(text: String) :: Bool, do: text != "" and Letters.every?(text, fn byte -> Letters.token?(byte) end)
+end

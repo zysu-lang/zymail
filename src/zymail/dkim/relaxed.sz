@@ -1,0 +1,19 @@
+# RFC 6376, 3.4.2.
+mod Relaxed do
+  pub fn spaces(line: String) :: String do
+    let plain = String.replace(line, "\t", " ")
+
+    if (String.contains?(plain, "  ") or String.ends_with?(plain, " ")) do
+      let words = List.filter(String.split(plain, " "), fn word -> word != "" end)
+      let start = if (String.starts_with?(plain, " ") and words != []), do: " ", else: ""
+
+      start <> String.join(words, " ")
+    else
+      plain
+    end
+  end
+
+  pub fn field(name: String, value: String) :: String do
+    "#{String.lower(name)}:#{String.trim(spaces(String.replace(value, "\r\n", "")))}"
+  end
+end

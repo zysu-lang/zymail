@@ -1,0 +1,38 @@
+from std.os import { Random }
+from std.text import { Base64 }
+from zymail.text import { Letters }
+
+# RFC 5322, 3.6.4, without the < and >.
+mod MessageId do
+  pub fn of(given: String?, sender: String) :: Result(String, Mail.Invalid) do
+    case given do
+      nil -> made(sender)
+      id -> if (good?(id)), do: {:ok, id}, else: {:error, {:message_id, id}}
+    end
+  end
+
+  fn made(sender: String) :: Result(String, Mail.Invalid) do
+    let place = case String.split_once(sender, "@") do
+      {_, domain} -> domain
+      nil -> "localhost"
+    end
+
+    case Random.bytes(16) do
+      nil -> {:error, :no_random}
+      bytes -> {:ok, "#{Base64.encode_url(bytes)}@#{place}"}
+    end
+  end
+
+  fn good?(id: String) :: Bool do
+    let parts = String.split(id, "@")
+
+    List.length(parts) == 2 and String.byte_size(id) <= 250 and List.all?(parts, fn part ->
+      part != "" and Letters.every?(part, fn byte -> byte == 46 or Letters.atom?(byte) end)
+    end)
+  end
+
+  pub fn word?(id: String) :: Bool do
+    id != "" and String.byte_size(id) <= 250 and
+      Letters.every?(id, fn byte -> byte == 46 or byte == 64 or Letters.atom?(byte) end)
+  end
+end

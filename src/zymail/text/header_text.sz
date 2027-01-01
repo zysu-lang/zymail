@@ -1,0 +1,65 @@
+from std.text import { Base64 }
+
+mod HeaderText do
+  # Gives 64 characters with the frame. The limit is 75.
+  fn word_bytes() :: Int, do: 39
+
+  pub fn free(text: String, used: Int) :: String do
+    if (plain?(text)), do: folded(text, used), else: encoded(text, used)
+  end
+
+  fn plain?(text: String) :: Bool do
+    let edges = String.starts_with?(text, " ") or String.ends_with?(text, " ")
+
+    Letters.ascii?(text) and not edges and not String.contains?(text, "=?") and longest(text) <= 70
+  end
+
+  pub fn longest(text: String) :: Int do
+    List.reduce(String.split(text, " "), 0, fn word, most -> Int.max(most, String.byte_size(word)) end)
+  end
+
+  # Breaks only before a space followed by a word, so no line has only spaces.
+  pub fn folded(text: String, used: Int) :: String, do: placed(text, 0, used, "")
+
+  fn placed(text: String, at: Int, used: Int, sink made: String) :: String do
+    if (at >= String.byte_size(text)) do
+      made
+    else
+      let stop = word_end(text, word_start(text, at))
+      let size = stop - at
+      let breaks = at > 0 and used + size > 76 and word_start(text, at) < String.byte_size(text)
+      let next = String.appended(made, if (breaks), do: "\r\n", else: "")
+
+      placed(text, stop, if (breaks), do: size, else: used + size, String.appended(next, String.slice(text, at, size)))
+    end
+  end
+
+  fn word_start(text: String, at: Int) :: Int do
+    if (at < String.byte_size(text) and String.byte_at(text, at) == 32), do: word_start(text, at + 1), else: at
+  end
+
+  fn word_end(text: String, at: Int) :: Int do
+    if (at < String.byte_size(text) and String.byte_at(text, at) != 32), do: word_end(text, at + 1), else: at
+  end
+
+  pub fn encoded(text: String, used: Int) :: String do
+    let words = String.join(encoded_words(text, 0, []), "\r\n ")
+
+    if (used > 12), do: "\r\n " <> words, else: words
+  end
+
+  fn encoded_words(text: String, at: Int, sink made: [String]) :: [String] do
+    if (at >= String.byte_size(text)) do
+      List.reverse(made)
+    else
+      let piece = Letters.piece(text, at, word_bytes())
+      let word = "=?UTF-8?B?#{Base64.encode(Binary.from_string(piece))}?="
+
+      encoded_words(text, at + String.byte_size(piece), [word | made])
+    end
+  end
+
+  pub fn quoted(text: String) :: String do
+    "\"" <> String.replace(String.replace(text, "\\", "\\\\"), "\"", "\\\"") <> "\""
+  end
+end

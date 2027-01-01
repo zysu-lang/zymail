@@ -1,0 +1,28 @@
+from std.time import { Date, Time, Timestamp, Timestamptz }
+
+# RFC 5322, 3.3, in UTC. nil when the year does not have four digits.
+mod MailDate do
+  pub fn show(at: Timestamptz) :: String? do
+    let local = Timestamptz.to_timestamp(at)
+    let day = Timestamp.date(local)
+
+    case {Date.parts(day), Timestamp.time(local)} do
+      {{year, month, date}, time} when time != nil and year >= 1900 and year <= 9999 ->
+        "#{weekday(day.days)}, #{date} #{month_name(month)} #{year} #{clock(time)} +0000"
+
+      _ -> nil
+    end
+  end
+
+  fn clock(time: Time) :: String do
+    let {hour, minute, second, _} = Time.parts(time)
+
+    "#{two(hour)}:#{two(minute)}:#{two(second)}"
+  end
+
+  fn two(n: Int) :: String, do: String.pad_start("#{n}", 2, "0")
+
+  fn weekday(days: Int) :: String, do: String.slice("SatSunMonTueWedThuFri", Int.modulo(days, 7) * 3, 3)
+
+  fn month_name(month: Int) :: String, do: String.slice("JanFebMarAprMayJunJulAugSepOctNovDec", month * 3 - 3, 3)
+end

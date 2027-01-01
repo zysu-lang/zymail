@@ -1,0 +1,80 @@
+from std.io import { File }
+from std.os import { Process }
+from zymail import { Mail, Smtp }
+
+mod Main do
+  pub fn main(args: [String]) :: :ok do
+    let mail = %Mail{
+      sender: %Mail.Address{email: "shop@example.com", name: "Loja São João"},
+      to: [%Mail.Address{email: "ana@example.com", name: "Ana Conceição"}, %Mail.Address{email: "nobody@example.com"}],
+      subject: "Your order nº 42 is on its way",
+      text: "Hello, Ana. The invoice is attached.",
+      html: "<p>Hello, <b>Ana</b>. The invoice is attached.</p>",
+      attachments: [%Mail.Attachment{name: "invoice.toml", content: {:file, "zysu.toml"}, content_type: "text/plain"}]
+    }
+
+    case Mail.prepare(mail) do
+      {:error, why} -> print("a bad message: #{Mail.show(why)}")
+      {:ok, ready} -> told(sent(ready))
+    end
+  end
+
+  fn sent(ready: Mail.Ready) :: Smtp.Delivery do
+    let settings = %Smtp.Settings{
+      host: setting("SMTP_HOST"),
+      port: port(),
+      sign_in: {:password, setting("SMTP_USER"), setting("SMTP_PASSWORD")},
+      authority: authority()
+    }
+
+    case Smtp.connect(settings) do
+      {:error, why} -> {:error, why}
+
+      {:ok, opened} ->
+        var smtp = opened
+        let done = Smtp.deliver(&smtp, ready)
+
+        Smtp.close(smtp)
+        done
+    end
+  end
+
+  fn told(done: Smtp.Delivery) :: :ok do
+    case done do
+      {:ok, receipt} ->
+        print("accepted for #{receipt.accepted}")
+
+      {:partial, receipt, refused} ->
+        print("accepted for #{receipt.accepted}")
+        List.each(refused, fn one -> print("not for #{Smtp.show(one)} (#{one.lasting})") end)
+
+      {:error, {:unknown, id}} ->
+        print("#{id} may have been delivered: look before you send it again")
+
+      {:error, why} ->
+        print("not sent: #{Smtp.show(why)}")
+    end
+  end
+
+  fn setting(name: String) :: String do
+    case Process.env(name) do
+      nil -> ""
+      value -> value
+    end
+  end
+
+  fn port() :: Int do
+    case String.to_int(setting("SMTP_PORT")) do
+      nil -> 465
+      number -> number
+    end
+  end
+
+  # Only for a server whose certificate the system does not trust.
+  fn authority() :: String? do
+    case File.read(setting("SMTP_AUTHORITY")) do
+      {:ok, pem} -> pem
+      {:error, _} -> nil
+    end
+  end
+end

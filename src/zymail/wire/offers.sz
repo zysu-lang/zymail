@@ -1,0 +1,39 @@
+mod Offers do
+  pub struct
+    starttls: Bool = false,
+    unicode: Bool = false,
+    eight_bits: Bool = false,
+    sized: Bool = false,
+    size: Int? = nil,
+    sign_in: [String] = []
+
+  pub fn of(answer: Answer) :: Offers do
+    case String.split(String.upper(answer.text), "\n") do
+      [_ | lines] -> List.reduce(lines, %Offers{}, fn line, all -> added(all, String.words(line)) end)
+      [] -> %Offers{}
+    end
+  end
+
+  fn added(all: Offers, words: [String]) :: Offers do
+    case words do
+      ["STARTTLS" | _] -> %Offers{all | starttls: true}
+      ["SMTPUTF8" | _] -> %Offers{all | unicode: true}
+      ["8BITMIME" | _] -> %Offers{all | eight_bits: true}
+      ["SIZE" | rest] -> %Offers{all | sized: true, size: limit(rest)}
+      ["AUTH" | names] -> %Offers{all | sign_in: names}
+      _ -> all
+    end
+  end
+
+  # Zero means no limit (RFC 1870, 3).
+  fn limit(words: [String]) :: Int? do
+    case words do
+      [number | _] ->
+        let size = String.to_int(number)
+
+        if (size == nil or size <= 0), do: nil, else: size
+
+      [] -> nil
+    end
+  end
+end

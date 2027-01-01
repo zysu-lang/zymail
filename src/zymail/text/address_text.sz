@@ -1,0 +1,59 @@
+from std.net import { Idna }
+
+# Checks an address and gives its domain in ASCII. A quoted local part is refused, because programs disagree on who
+# receives it.
+mod AddressText do
+  pub fn read(text: String) :: String? do
+    case String.last_index_of(text, "@") do
+      nil ->
+        nil
+
+      at ->
+        let name = String.slice(text, 0, at)
+        let place = domain(String.slice(text, at + 1, String.byte_size(text) - at - 1))
+        let fits = String.byte_size(name) <= 64 and String.byte_size(text) <= 254
+
+        if (place == nil or not fits or not local?(name)), do: nil, else: joined(name, place)
+    end
+  end
+
+  fn joined(name: String, place: String) :: String? do
+    let all = "#{name}@#{place}"
+
+    if (String.byte_size(all) <= 254), do: all, else: nil
+  end
+
+  # RFC 5321, 4.1.2, and RFC 6531, 3.3.
+  fn local?(name: String) :: Bool do
+    let parts = String.split(name, ".")
+
+    Letters.clean?(name) and List.all?(parts, fn part ->
+      part != "" and Letters.every?(part, fn byte -> byte > 127 or Letters.atom?(byte) end)
+    end) and not space?(name, 0)
+  end
+
+  # Unicode spaces and zero-width characters make different addresses look the same.
+  fn space?(name: String, at: Int) :: Bool do
+    let marks = ["\xc2\xa0", "\xe1\x9a\x80", "\xe2\x80", "\xe2\x81", "\xe3\x80\x80", "\xef\xbb\xbf", "\xc2\xad"]
+
+    at < String.byte_size(name) and
+      (List.any?(marks, fn mark -> String.matches_at?(name, at, mark) end) or space?(name, at + 1))
+  end
+
+  pub fn domain(text: String) :: String? do
+    let made = if (Letters.clean?(text)), do: Idna.to_ascii(text), else: nil
+
+    if (made == nil), do: nil, else: if (host?(made)), do: String.lower(made), else: nil
+  end
+
+  fn host?(name: String) :: Bool do
+    String.byte_size(name) <= 253 and List.all?(String.split(name, "."), fn label -> label?(label) end)
+  end
+
+  fn label?(label: String) :: Bool do
+    let size = String.byte_size(label)
+
+    size > 0 and size < 64 and not String.starts_with?(label, "-") and not String.ends_with?(label, "-") and
+      Letters.every?(label, fn byte -> byte == 45 or Letters.alphanumeric?(byte) end)
+  end
+end

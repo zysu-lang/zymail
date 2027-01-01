@@ -1,0 +1,57 @@
+# Dot stuffing (RFC 5321, 2.3.8 and 4.5.2). A lone CR or LF is never sent: a server that took it for a line end could
+# read the rest as commands (SMTP smuggling).
+mod Dots do
+  pub type Before = :start | :cr | :middle
+
+  pub fn doubled(text: String, before: Before) :: {String, Before} do
+    if (before == :start and safe?(text)), do: {text, :start}, else: careful(text, before)
+  end
+
+  fn safe?(text: String) :: Bool do
+    let lines = String.count(text, "\r\n")
+
+    String.ends_with?(text, "\r\n") and not String.starts_with?(text, ".") and not String.contains?(text, "\n.") and
+      String.count(text, "\n") == lines and String.count(text, "\r") == lines
+  end
+
+  fn careful(text: String, before: Before) :: {String, Before} do
+    var made = ""
+    var was = before
+    var at = 0
+
+    while (at < String.byte_size(text)) do
+      let byte = String.byte_at(text, at)
+
+      if (was == :cr and byte != 10) do
+        made = String.appended(made, "\n")
+        was = :start
+      end
+      if (byte == 10 and was != :cr) do
+        made = String.appended(made, "\r")
+      end
+      if (byte == 46 and was == :start) do
+        made = String.appended(made, ".")
+      end
+      made = String.byte_appended(made, byte)
+      was = after_byte(byte)
+      at = at + 1
+    end
+    {made, was}
+  end
+
+  fn after_byte(byte: Int) :: Before do
+    cond do
+      byte == 13 -> :cr
+      byte == 10 -> :start
+      true -> :middle
+    end
+  end
+
+  pub fn ending(before: Before) :: String do
+    case before do
+      :start -> ".\r\n"
+      :cr -> "\n.\r\n"
+      :middle -> "\r\n.\r\n"
+    end
+  end
+end

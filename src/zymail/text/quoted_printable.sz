@@ -1,0 +1,87 @@
+# RFC 2045, 6.7. A dot at the start of a line is written =2E, so no line is a single dot even for a server with its
+# own idea of the end of a message.
+mod QuotedPrintable do
+  struct Writing do
+    made: Binary
+    size: Int = 0
+    column: Int = 0
+  end
+
+  # LF and CRLF end a line. A CR alone is encoded as =0D.
+  pub fn encode(text: String) :: String do
+    let size = String.byte_size(text)
+    var w = %Writing{made: Binary.new(size * 3 + (size * 3 / 72 + 2) * 3)}
+    var at = 0
+
+    while (at < size) do
+      let byte = String.byte_at(text, at)
+
+      cond do
+        byte == 10 -> ended(&w)
+        byte == 13 and at + 1 < size and next(text, at) == 10 -> ok()
+        plain?(byte, w.column, next(text, at)) -> literal(&w, byte)
+        true -> escaped(&w, byte)
+      end
+      at = at + 1
+    end
+    if (w.column > 0 or size == 0), do: ended(&w)
+    shown(Binary.shrink(w.made, w.size))
+  end
+
+  fn ok() :: :ok, do: :ok
+
+  fn next(text: String, at: Int) :: Int do
+    if (at + 1 < String.byte_size(text)), do: String.byte_at(text, at + 1), else: 10
+  end
+
+  fn plain?(byte: Int, column: Int, next: Int) :: Bool do
+    cond do
+      byte == 32 or byte == 9 -> next != 10 and next != 13
+      byte == 46 -> column > 0 and column < 75
+      true -> byte > 32 and byte < 127 and byte != 61
+    end
+  end
+
+  fn literal(inout w: Writing, byte: Int) :: :ok do
+    cut(&w, 1)
+    put(&w, byte)
+  end
+
+  fn escaped(inout w: Writing, byte: Int) :: :ok do
+    let digits = "0123456789ABCDEF"
+
+    cut(&w, 3)
+    put(&w, 61)
+    put(&w, String.byte_at(digits, byte / 16))
+    put(&w, String.byte_at(digits, byte &&& 15))
+  end
+
+  fn cut(inout w: Writing, count: Int) :: :ok do
+    if (w.column + count > 75) do
+      put(&w, 61)
+      ended(&w)
+    end
+    :ok
+  end
+
+  fn ended(inout w: Writing) :: :ok do
+    put(&w, 13)
+    put(&w, 10)
+    w.column = 0
+    :ok
+  end
+
+  fn put(inout w: Writing, byte: Int) :: :ok do
+    w.made = Binary.put(w.made, w.size, byte: UInt8.wrap(byte))
+    w.size = w.size + 1
+    w.column = w.column + 1
+    :ok
+  end
+
+  fn shown(bytes: Binary) :: String do
+    case Binary.to_string(bytes) do
+      nil -> ""
+      text -> text
+    end
+  end
+end

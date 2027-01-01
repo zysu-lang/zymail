@@ -1,0 +1,24 @@
+from std.os import { Task }
+from std.net import { NetError, TcpSocket }
+
+# Listens while a message goes out: if a server refuses early and closes, its answer is lost at the next write. It
+# waits for raw bytes only, because TLS belongs to the writer.
+mod Ear do
+  pub type Ear = Task.Task(Result(Binary, NetError))
+
+  fn longest_ms() :: Int, do: 86400000
+
+  pub fn open(line: Line.Line) :: Ear do
+    let socket = Line.socket(line)
+
+    Task.async(fn -> TcpSocket.read_within(socket, 16709, longest_ms()) end)
+  end
+
+  pub fn heard(ear: Ear, ms: Int) :: Result(Binary, NetError)? do
+    case Task.yield(ear, ms) do
+      nil -> nil
+      {:ok, got} -> got
+      {:exit, _} -> {:error, :closed}
+    end
+  end
+end

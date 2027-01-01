@@ -1,0 +1,5 @@
+[project]
+name = "signed"
+
+[dependencies.zymail]
+path = "../.."
